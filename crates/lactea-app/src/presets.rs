@@ -29,13 +29,15 @@ pub struct PresetEntry {
     pub variants: Vec<PathBuf>,
 }
 
-/// Returns true if a path looks like a unit-test or diagnostic fixture rather than a real preset.
+/// Returns true if a path looks like a unit-test, doc example, or diagnostic fixture rather than a real preset.
 pub fn is_test_fixture(path: &Path) -> bool {
     path.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
         s.eq_ignore_ascii_case("tests")
             || s.eq_ignore_ascii_case("fixtures")
             || s.eq_ignore_ascii_case("projectm-upstream")
+            || s.eq_ignore_ascii_case("docs")
+            || s.eq_ignore_ascii_case("authoring")
     })
 }
 
