@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -28,6 +28,10 @@ struct Running {
     window: Arc<Window>,
     gfx: Gfx,
     viz: Box<dyn Visualizer>,
+    #[cfg(feature = "engine")]
+    gallery: Option<crate::gallery::Gallery>,
+    #[cfg(feature = "engine")]
+    toast_overlay: crate::search_overlay::SearchOverlay,
 }
 
 /// The next preset being read and prepared on a worker thread ([`Visualizer::preparer`]).
@@ -84,14 +88,33 @@ pub struct App {
     pending_auto_cut: bool,
     /// `--screenshot` was written; a run that ends without it is an error.
     screenshot_saved: bool,
+    /// Currently showing the multi-tile gallery view instead of solo mode.
+    gallery_active: bool,
+    /// True when solo mode was opened by double-clicking a gallery tile (Esc returns to gallery).
+    solo_from_gallery: bool,
+    /// Saved fullscreen state before entering solo from gallery, restored on Esc.
+    gallery_was_fullscreen: bool,
+    /// Saved lock state before entering solo from gallery, restored on Esc.
+    gallery_was_locked: bool,
+    /// True while typing into the `/` gallery search box.
+    search_editing: bool,
+    /// Current gallery filter text.
+    search_query: String,
+    /// Active variant index for the currently shown solo preset (0 = primary, 1.. = `variants[i-1]`).
+    current_variant: usize,
+    /// Temporary banner shown in solo view (text + expiry instant).
+    toast: Option<(String, Instant)>,
+    /// Accumulated smooth scroll delta for touchpad/high-res wheels.
+    scroll_accum: f32,
 }
 
 /// Preset list from the CLI: `--preset` first, then every `--dir` (or the first existing default
-/// directory, see [`presets::default_preset_dirs`], when neither was given).
+/// directory, see [`presets::default_preset_dirs`], when neither was given), sorted in a `BTreeMap`
+/// by case-insensitive display name.
 pub(crate) fn collect_presets(args: &Args) -> Vec<PresetEntry> {
-    let mut out: Vec<PresetEntry> = Vec::new();
+    let mut raw: Vec<PresetEntry> = Vec::new();
     if let Some(p) = &args.preset {
-        out.push(presets::entry_for_file(p));
+        raw.push(presets::entry_for_file(p));
     }
     let mut dirs = args.dir.clone();
     if dirs.is_empty() && args.preset.is_none() {
@@ -109,8 +132,15 @@ pub(crate) fn collect_presets(args: &Args) -> Vec<PresetEntry> {
         if found.is_empty() {
             log::warn!("no .milk presets found under {}", d.display());
         }
-        presets::append_unique(&mut out, found);
+        presets::append_unique(&mut raw, found);
     }
+    let explicit = args.preset.is_some().then(|| raw.remove(0));
+    let deduped = presets::deduplicate_and_group(raw);
+    let mut out = Vec::with_capacity(deduped.len() + usize::from(explicit.is_some()));
+    if let Some(first) = explicit {
+        out.push(first);
+    }
+    out.extend(deduped);
     out
 }
 
@@ -277,6 +307,7 @@ impl App {
             );
         }
         let static_status = audio.static_status();
+        let gallery_active = args.gallery && args.visualizer != VisualizerKind::Scope;
         Self {
             prefetch: None,
             explicit_first: args.preset.is_some(),
@@ -314,6 +345,15 @@ impl App {
             refresh_checked: None,
             pending_auto_cut: false,
             screenshot_saved: false,
+            gallery_active,
+            solo_from_gallery: false,
+            gallery_was_fullscreen: false,
+            gallery_was_locked: false,
+            search_editing: false,
+            search_query: String::new(),
+            current_variant: 0,
+            toast: None,
+            scroll_accum: 0.0,
         }
     }
 
@@ -423,7 +463,51 @@ impl App {
             self.args.screenshot.is_some(),
         )?;
         let viz = self.make_visualizer(&gfx)?;
-        Ok(Running { window, gfx, viz })
+        #[cfg(feature = "engine")]
+        let gallery = if self.gallery_active {
+            Some(self.make_gallery(&gfx)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "engine")]
+        let toast_overlay = crate::search_overlay::SearchOverlay::new(&gfx.device, gfx.format());
+        Ok(Running {
+            window,
+            gfx,
+            viz,
+            #[cfg(feature = "engine")]
+            gallery,
+            #[cfg(feature = "engine")]
+            toast_overlay,
+        })
+    }
+
+    #[cfg(feature = "engine")]
+    fn make_gallery(&self, gfx: &Gfx) -> Result<crate::gallery::Gallery, String> {
+        let entries = self.presets.entries().to_vec();
+        let opts = crate::engine_vis::EngineOptions {
+            seed: self.args.engine_seed(),
+            fps: self.args.fps.unwrap_or(60),
+            preset_duration: self.args.duration,
+            compat: self.args.compat,
+            mesh: self.args.mesh,
+            flash_limit: self.args.flash_limit,
+            render_scale: self.args.render_scale,
+            keep_feedback_on_resize: self.args.keep_feedback_on_resize,
+            auto_hard_cut_mode: 0,
+            shader_overrides: parse_shader_overrides(&self.args)?,
+        };
+        crate::gallery::Gallery::new(
+            &gfx.device,
+            &gfx.queue,
+            gfx.format(),
+            gfx.size(),
+            self.audio.sample_rate(),
+            self.texture_dirs.clone(),
+            opts,
+            entries,
+            self.args.grid,
+        )
     }
 
     /// The GPU device was lost: rebuild device, surface and visualizer, then reload the preset.
@@ -605,6 +689,14 @@ impl App {
                 Ok(()) => {
                     self.follow_compat(run.viz.current_compat());
                     self.presets.commit(idx, nav, now);
+                    self.current_variant = 0;
+                    let total_v = entry.variants.len() + 1;
+                    let msg = if total_v > 1 {
+                        format!("{} (1/{total_v} - V for variant)", entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    self.toast = Some((msg, now + Duration::from_secs(2)));
                     run.viz
                         .set_loaded_preset_duration(self.presets.loaded_duration());
                     log::info!(
@@ -654,14 +746,76 @@ impl App {
 
     // ---- input ----------------------------------------------------------------------------
 
-    fn toggle_fullscreen(&mut self, window: &Window) {
-        self.fullscreen = window.fullscreen().is_none();
-        window.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+    fn set_fullscreen(&mut self, window: &Window, on: bool) {
+        self.fullscreen = on;
+        let target = on.then(|| Fullscreen::Borderless(window.current_monitor()));
+        window.set_fullscreen(target);
         window.set_cursor_visible(!self.fullscreen);
     }
 
+    fn toggle_fullscreen(&mut self, window: &Window) {
+        self.set_fullscreen(window, window.fullscreen().is_none());
+    }
+
     fn on_key(&mut self, el: &ActiveEventLoop, ev: KeyEvent) {
-        if ev.state != ElementState::Pressed || ev.repeat {
+        if ev.state != ElementState::Pressed {
+            return;
+        }
+        #[cfg(feature = "engine")]
+        if self.gallery_active {
+            use winit::keyboard::{Key, NamedKey};
+            if self.search_editing {
+                let mut changed = false;
+                match &ev.logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.search_editing = false;
+                        self.search_query.clear();
+                        changed = true;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        self.search_editing = false;
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        if self.search_query.pop().is_some() {
+                            changed = true;
+                        }
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        self.search_query.push(' ');
+                        changed = true;
+                    }
+                    Key::Character(s) => {
+                        for ch in s.chars() {
+                            if !ch.is_control() {
+                                self.search_query.push(ch);
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(mut run) = self.run.take() {
+                    if changed && let Some(gallery) = &mut run.gallery {
+                        gallery.set_filter(&run.gfx.device, &run.gfx.queue, &self.search_query);
+                    }
+                    self.update_title(&run, true);
+                    self.run = Some(run);
+                }
+                return;
+            }
+            if !ev.repeat
+                && let Key::Character(c) = &ev.logical_key
+                && c.as_str() == "/"
+            {
+                self.search_editing = true;
+                if let Some(run) = self.run.take() {
+                    self.update_title(&run, true);
+                    self.run = Some(run);
+                }
+                return;
+            }
+        }
+        if ev.repeat {
             return;
         }
         if let Some(action) = action_for_key(&ev.logical_key) {
@@ -676,9 +830,66 @@ impl App {
         let now = Instant::now();
         match action {
             Action::Quit => el.exit(),
+            Action::Escape => {
+                if self.solo_from_gallery && !self.gallery_active {
+                    self.gallery_active = true;
+                    self.solo_from_gallery = false;
+                    if self.presets.locked() != self.gallery_was_locked {
+                        self.presets.toggle_lock();
+                    }
+                    if self.fullscreen != self.gallery_was_fullscreen {
+                        self.set_fullscreen(&run.window, self.gallery_was_fullscreen);
+                    }
+                    self.update_title(&run, true);
+                } else if self.gallery_active && !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    #[cfg(feature = "engine")]
+                    if let Some(gallery) = &mut run.gallery {
+                        gallery.set_filter(&run.gfx.device, &run.gfx.queue, "");
+                    }
+                    self.update_title(&run, true);
+                } else {
+                    el.exit();
+                }
+            }
+            Action::ToggleGallery =>
+            {
+                #[cfg(feature = "engine")]
+                if self.args.visualizer == VisualizerKind::Engine {
+                    self.gallery_active = !self.gallery_active;
+                    self.solo_from_gallery = false;
+                    if self.gallery_active && run.gallery.is_none() {
+                        match self.make_gallery(&run.gfx) {
+                            Ok(g) => run.gallery = Some(g),
+                            Err(e) => {
+                                log::error!("cannot start gallery: {e}");
+                                self.gallery_active = false;
+                            }
+                        }
+                    }
+                    self.update_title(&run, true);
+                }
+            }
             Action::Navigate(nav) => {
-                self.presets.resume();
-                self.switch(&mut run, nav, now);
+                #[cfg(feature = "engine")]
+                if self.gallery_active
+                    && let Some(gallery) = &mut run.gallery
+                {
+                    match nav {
+                        Nav::Next | Nav::Auto => gallery.next_page(),
+                        Nav::Prev => gallery.prev_page(),
+                        Nav::Random => gallery.next_page(),
+                    }
+                    self.update_title(&run, true);
+                } else {
+                    self.presets.resume();
+                    self.switch(&mut run, nav, now);
+                }
+                #[cfg(not(feature = "engine"))]
+                {
+                    self.presets.resume();
+                    self.switch(&mut run, nav, now);
+                }
             }
             Action::CycleAutoHardCut => match run.viz.auto_hard_cut_mode() {
                 None => log::info!(
@@ -694,6 +905,39 @@ impl App {
                     self.update_title(&run, true);
                 }
             },
+            Action::NextVariant => {
+                if !self.gallery_active
+                    && let Some(entry) = self.presets.current_entry().cloned()
+                {
+                    let total = entry.variants.len() + 1;
+                    if total > 1 {
+                        let next_v = (self.current_variant + 1) % total;
+                        let path = if next_v == 0 {
+                            entry.path.clone()
+                        } else {
+                            entry.variants[next_v - 1].clone()
+                        };
+                        let var_entry = presets::entry_for_file(&path);
+                        match Self::load_entry(&mut run, &var_entry, Change::Cut) {
+                            Ok(()) => {
+                                self.current_variant = next_v;
+                                let msg = format!("{} ({}/{total})", var_entry.name, next_v + 1);
+                                log::info!("variant: {msg}");
+                                self.toast = Some((msg, now + Duration::from_secs(2)));
+                                self.update_title(&run, true);
+                            }
+                            Err(e) => {
+                                log::warn!("variant '{}' failed: {e}", var_entry.name);
+                            }
+                        }
+                    } else {
+                        self.toast = Some((
+                            format!("{} (no other variants)", entry.name),
+                            now + Duration::from_secs(2),
+                        ));
+                    }
+                }
+            }
             Action::ToggleFullscreen => self.toggle_fullscreen(&run.window),
             Action::ToggleLock => {
                 let locked = self.presets.toggle_lock();
@@ -722,7 +966,7 @@ impl App {
         self.run = Some(run);
     }
 
-    fn on_click(&mut self, window: &Window) {
+    fn on_click(&mut self, run: &mut Running) {
         let now = Instant::now();
         let p = self.cursor;
         let double = self.last_click.is_some_and(|(t, q)| {
@@ -732,7 +976,44 @@ impl App {
         });
         if double {
             self.last_click = None;
-            self.toggle_fullscreen(window);
+            #[cfg(feature = "engine")]
+            if self.gallery_active
+                && let Some(gallery) = &run.gallery
+                && let Some((idx, entry)) = gallery.preset_at(p.x, p.y)
+            {
+                let entry = entry.clone();
+                match Self::load_entry(run, &entry, Change::Cut) {
+                    Ok(()) => {
+                        self.follow_compat(run.viz.current_compat());
+                        self.presets.commit(idx, Nav::Next, now);
+                        self.current_variant = 0;
+                        let total_v = entry.variants.len() + 1;
+                        let msg = if total_v > 1 {
+                            format!("{} (1/{total_v} - V for variant)", entry.name)
+                        } else {
+                            entry.name.clone()
+                        };
+                        self.toast = Some((msg, now + Duration::from_secs(2)));
+                        run.viz
+                            .set_loaded_preset_duration(self.presets.loaded_duration());
+                        self.gallery_was_locked = self.presets.locked();
+                        if !self.presets.locked() {
+                            self.presets.toggle_lock();
+                        }
+                        self.gallery_was_fullscreen = run.window.fullscreen().is_some();
+                        self.gallery_active = false;
+                        self.solo_from_gallery = true;
+                        self.set_fullscreen(&run.window, true);
+                        log::info!("gallery -> solo (fullscreen, locked): {}", entry.name);
+                        self.update_title(run, true);
+                    }
+                    Err(e) => {
+                        log::warn!("gallery: failed to open '{}': {e}", entry.name);
+                    }
+                }
+                return;
+            }
+            self.toggle_fullscreen(&run.window);
         } else {
             self.last_click = Some((now, p));
         }
@@ -768,6 +1049,24 @@ impl App {
             return;
         }
         self.last_title_at = now;
+        #[cfg(feature = "engine")]
+        if self.gallery_active
+            && let Some(gallery) = &run.gallery
+        {
+            let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
+            let title = format!(
+                "lactea | {} | {} | {:.0} fps",
+                gallery.title_summary(cursor, self.search_editing),
+                self.audio_text(),
+                self.fps
+            );
+            if title != self.last_title {
+                log::debug!(target: "lactea::title", "{title}");
+                run.window.set_title(&title);
+                self.last_title = title;
+            }
+            return;
+        }
         let compat = match (self.args.compat, run.viz.current_compat()) {
             (CompatArg::Auto, Some(c)) if self.presets.current().is_some() => {
                 format!(" [{}]", c.label())
@@ -898,6 +1197,10 @@ impl App {
         }
         if run.gfx.resize(size.width, size.height) {
             run.viz.resize(size.width, size.height);
+            #[cfg(feature = "engine")]
+            if let Some(gallery) = &mut run.gallery {
+                gallery.resize(&run.gfx.device, &run.gfx.queue, size.width, size.height);
+            }
             log::debug!("resized to {}x{}", size.width, size.height);
         }
 
@@ -913,6 +1216,15 @@ impl App {
         }
         self.last_audio_poll = now;
         if !self.pcm.is_empty() {
+            #[cfg(feature = "engine")]
+            if self.gallery_active
+                && let Some(gallery) = &mut run.gallery
+            {
+                gallery.push_pcm(&self.pcm, crate::audio::CHANNELS);
+            } else {
+                run.viz.push_pcm(&self.pcm, crate::audio::CHANNELS);
+            }
+            #[cfg(not(feature = "engine"))]
             run.viz.push_pcm(&self.pcm, crate::audio::CHANNELS);
         }
         if let AudioFeed::Deterministic(w) = &self.audio
@@ -928,17 +1240,19 @@ impl App {
 
         // Preset: first load, then an MD3 auto hard cut (a hard cut, nothing to do for mode 7 and
         // while locked or with a single preset), then timer.
-        let auto_cut = std::mem::take(&mut self.pending_auto_cut)
-            && !self.presets.locked()
-            && self.presets.len() > 1;
-        if self.presets.first_load_due() {
-            self.switch(&mut run, Nav::Next, now);
-        } else if auto_cut {
-            log::debug!("preset switch requested: auto hard cut");
-            self.switch_with(&mut run, Nav::Auto, now, true);
-        } else if self.presets.auto_due(now) {
-            log::debug!("preset switch requested: display time is up");
-            self.switch(&mut run, Nav::Auto, now);
+        if !self.gallery_active {
+            let auto_cut = std::mem::take(&mut self.pending_auto_cut)
+                && !self.presets.locked()
+                && self.presets.len() > 1;
+            if self.presets.first_load_due() {
+                self.switch(&mut run, Nav::Next, now);
+            } else if auto_cut {
+                log::debug!("preset switch requested: auto hard cut");
+                self.switch_with(&mut run, Nav::Auto, now, true);
+            } else if self.presets.auto_due(now) {
+                log::debug!("preset switch requested: display time is up");
+                self.switch(&mut run, Nav::Auto, now);
+            }
         }
 
         let time = match &self.audio {
@@ -961,18 +1275,65 @@ impl App {
                 let inside = self.cursor_inside
                     && (0.0..f64::from(size.width)).contains(&self.cursor.x)
                     && (0.0..f64::from(size.height)).contains(&self.cursor.y);
-                run.viz.set_mouse(
-                    inside.then(|| {
-                        [
-                            (self.cursor.x / f64::from(size.width)) as f32,
-                            (self.cursor.y / f64::from(size.height)) as f32,
-                        ]
-                    }),
-                    self.left_down,
-                );
-                run.viz.render(&mut enc, &view, time, self.frame as u32);
-                if run.viz.take_auto_cuts() > 0 && !self.presets.locked() {
-                    self.pending_auto_cut = true;
+                #[cfg(feature = "engine")]
+                if self.gallery_active
+                    && let Some(gallery) = &mut run.gallery
+                {
+                    let cursor = inside.then_some((self.cursor.x, self.cursor.y));
+                    gallery.render(
+                        &run.gfx.device,
+                        &run.gfx.queue,
+                        &mut enc,
+                        &view,
+                        cursor,
+                        time,
+                        self.fps,
+                        self.search_editing,
+                    );
+                } else {
+                    run.viz.set_mouse(
+                        inside.then(|| {
+                            [
+                                (self.cursor.x / f64::from(size.width)) as f32,
+                                (self.cursor.y / f64::from(size.height)) as f32,
+                            ]
+                        }),
+                        self.left_down,
+                    );
+                    run.viz.render(&mut enc, &view, time, self.frame as u32);
+                    if let Some((text, until)) = &self.toast {
+                        if now < *until {
+                            run.toast_overlay.render_banner(
+                                &run.gfx.queue,
+                                &mut enc,
+                                &view,
+                                (size.width, size.height),
+                                text,
+                                false,
+                            );
+                        } else {
+                            self.toast = None;
+                        }
+                    }
+                    if run.viz.take_auto_cuts() > 0 && !self.presets.locked() {
+                        self.pending_auto_cut = true;
+                    }
+                }
+                #[cfg(not(feature = "engine"))]
+                {
+                    run.viz.set_mouse(
+                        inside.then(|| {
+                            [
+                                (self.cursor.x / f64::from(size.width)) as f32,
+                                (self.cursor.y / f64::from(size.height)) as f32,
+                            ]
+                        }),
+                        self.left_down,
+                    );
+                    run.viz.render(&mut enc, &view, time, self.frame as u32);
+                    if run.viz.take_auto_cuts() > 0 && !self.presets.locked() {
+                        self.pending_auto_cut = true;
+                    }
                 }
                 let shot = match &self.args.screenshot {
                     Some(_) if self.frame == self.args.screenshot_frame => {
@@ -1063,9 +1424,39 @@ impl ApplicationHandler for App {
             } => {
                 self.left_down = state == ElementState::Pressed;
                 if self.left_down
-                    && let Some(run) = self.run.take()
+                    && let Some(mut run) = self.run.take()
                 {
-                    self.on_click(&run.window);
+                    self.on_click(&mut run);
+                    self.run = Some(run);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                #[cfg(feature = "engine")]
+                if self.gallery_active
+                    && let Some(mut run) = self.run.take()
+                {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 60.0) as f32,
+                    };
+                    self.scroll_accum += lines;
+                    // Scroll up (positive) zooms in -> fewer, larger tiles (-1);
+                    // Scroll down (negative) zooms out -> more, smaller tiles (+1).
+                    let step = if self.scroll_accum >= 0.8 {
+                        self.scroll_accum = 0.0;
+                        -1
+                    } else if self.scroll_accum <= -0.8 {
+                        self.scroll_accum = 0.0;
+                        1
+                    } else {
+                        0
+                    };
+                    if step != 0
+                        && let Some(gallery) = &mut run.gallery
+                    {
+                        gallery.adjust_grid(&run.gfx.device, &run.gfx.queue, step);
+                        self.update_title(&run, true);
+                    }
                     self.run = Some(run);
                 }
             }

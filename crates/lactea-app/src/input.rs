@@ -7,9 +7,12 @@ use crate::presets::Nav;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Quit,
+    Escape,
     Navigate(Nav),
     ToggleLock,
     ToggleFullscreen,
+    ToggleGallery,
+    NextVariant,
     /// Write every pipeline stage of the last frame as `lactea-debug-<frame>-<stage>.png` into
     /// `$LACTEA_DEBUG_DIR` (default: `<temp dir>/lactea-debug`).
     DumpStages,
@@ -17,10 +20,10 @@ pub enum Action {
     CycleAutoHardCut,
 }
 
-/// N/Right/Space next, P/Left previous, R random, L lock, F/F11 fullscreen, D dump pipeline stages, F8 auto hard cut mode, Esc/Q quit.
+/// N/Right/Space next, P/Left previous, R random, L lock, F/F11 fullscreen, G gallery, D dump pipeline stages, F8 auto hard cut mode, Esc back/quit, Q quit.
 pub fn action_for_key(key: &Key) -> Option<Action> {
     match key {
-        Key::Named(NamedKey::Escape) => Some(Action::Quit),
+        Key::Named(NamedKey::Escape) => Some(Action::Escape),
         Key::Named(NamedKey::ArrowRight | NamedKey::Space) => Some(Action::Navigate(Nav::Next)),
         Key::Named(NamedKey::ArrowLeft) => Some(Action::Navigate(Nav::Prev)),
         Key::Named(NamedKey::F11) => Some(Action::ToggleFullscreen),
@@ -32,6 +35,8 @@ pub fn action_for_key(key: &Key) -> Option<Action> {
             "r" => Some(Action::Navigate(Nav::Random)),
             "l" => Some(Action::ToggleLock),
             "f" => Some(Action::ToggleFullscreen),
+            "g" => Some(Action::ToggleGallery),
+            "v" => Some(Action::NextVariant),
             "d" => Some(Action::DumpStages),
             _ => None,
         },
@@ -79,7 +84,7 @@ mod tests {
     fn bindings_match_the_documented_keys() {
         use Action::*;
         let cases = [
-            (Key::Named(NamedKey::Escape), Quit),
+            (Key::Named(NamedKey::Escape), Escape),
             (ch("q"), Quit),
             (ch("Q"), Quit),
             (Key::Named(NamedKey::ArrowRight), Navigate(Nav::Next)),
@@ -91,6 +96,8 @@ mod tests {
             (ch("r"), Navigate(Nav::Random)),
             (ch("l"), ToggleLock),
             (ch("f"), ToggleFullscreen),
+            (ch("g"), ToggleGallery),
+            (ch("v"), NextVariant),
             (ch("d"), DumpStages),
             (Key::Named(NamedKey::F11), ToggleFullscreen),
             (Key::Named(NamedKey::F8), CycleAutoHardCut),

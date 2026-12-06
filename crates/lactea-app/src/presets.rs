@@ -25,6 +25,98 @@ pub struct PresetEntry {
     pub path: PathBuf,
     /// Display name: path relative to its scan root, without `.milk` (a `.milk2` keeps its extension).
     pub name: String,
+    /// Additional variant files belonging to the same preset family (cycled with `V`).
+    pub variants: Vec<PathBuf>,
+}
+
+/// Normalize a preset filename into a family key so numbered/remixed variants
+/// (e.g. `foo (1).milk`, `foo (2).milk`, `foo v2.milk`, `foo [mix].milk`) group together.
+pub fn variant_family_key(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    // Strip parenthesized and bracketed suffixes/tags.
+    let mut cleaned = String::with_capacity(stem.len());
+    let mut paren_depth = 0u32;
+    let mut bracket_depth = 0u32;
+    for ch in stem.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    // Collapse whitespace and trim trailing version/number/remix tokens.
+    let mut words: Vec<&str> = cleaned.split_whitespace().collect();
+    while let Some(&last) = words.last() {
+        let trimmed = last.trim_matches(|c: char| matches!(c, '-' | '_' | '.' | '+' | ','));
+        let is_variant_token = trimmed.is_empty()
+            || trimmed.chars().all(|c| c.is_ascii_digit())
+            || (trimmed.starts_with('v')
+                && trimmed.len() > 1
+                && trimmed[1..].chars().all(|c| {
+                    c.is_ascii_digit() || c == '.' || c.is_ascii_alphabetic() && trimmed.len() <= 4
+                }))
+            || matches!(
+                trimmed,
+                "mix" | "remix" | "rmx" | "edit" | "nz+" | "nz" | "mash" | "tweak" | "ver"
+            );
+        if is_variant_token && words.len() > 1 {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    let key = words.join(" ");
+    if key.is_empty() { stem } else { key }
+}
+
+/// Fast 64-bit FNV-1a hash of raw file bytes for exact-content deduplication.
+pub fn content_hash(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in &bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(h)
+}
+
+/// Deduplicate presets by exact content hash and collapse variant families into a single
+/// primary `PresetEntry` (keeping extra variants in `PresetEntry::variants`), sorted in a `BTreeMap`.
+pub fn deduplicate_and_group(raw: Vec<PresetEntry>) -> Vec<PresetEntry> {
+    let mut seen_hashes: HashSet<u64> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut families: std::collections::BTreeMap<String, PresetEntry> =
+        std::collections::BTreeMap::new();
+
+    for entry in raw {
+        let lower_name = entry
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| entry.name.to_ascii_lowercase());
+        if !seen_names.insert(lower_name) {
+            continue;
+        }
+        if let Some(h) = content_hash(&entry.path)
+            && !seen_hashes.insert(h)
+        {
+            continue;
+        }
+        let family = variant_family_key(&entry.path);
+        match families.get_mut(&family) {
+            Some(primary) => primary.variants.push(entry.path),
+            None => {
+                families.insert(family, entry);
+            }
+        }
+    }
+    families.into_values().collect()
 }
 
 /// Recursively collect `*.milk` and `*.prjm` (any case) below `dir`, and with `milk2` also `*.milk2` (double presets, which only
@@ -42,6 +134,7 @@ pub fn scan_dir(dir: &Path, milk2: bool) -> Vec<PresetEntry> {
                     rel.with_extension("").to_string_lossy().into_owned()
                 },
                 path,
+                variants: Vec::new(),
             }
         })
         .collect()
@@ -93,6 +186,7 @@ pub fn entry_for_file(path: &Path) -> PresetEntry {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string()),
         path: path.to_path_buf(),
+        variants: Vec::new(),
     }
 }
 
@@ -188,6 +282,10 @@ impl PresetBrowser {
         &self.entries[idx]
     }
 
+    pub fn entries(&self) -> &[PresetEntry] {
+        &self.entries
+    }
+
     pub fn current(&self) -> Option<usize> {
         self.current
     }
@@ -256,7 +354,7 @@ impl PresetBrowser {
             Nav::Next => self.navigate(false, lactea::Playlist::next_index),
             Nav::Auto => self.navigate(configured, lactea::Playlist::next_index),
             Nav::Random => self.navigate(true, lactea::Playlist::next_index),
-            Nav::Prev => self.playlist.last_index().map(|i| i as usize),
+            Nav::Prev => self.navigate(false, lactea::Playlist::previous_index),
         }
     }
 
@@ -268,10 +366,11 @@ impl PresetBrowser {
         (!self.playlist.shuffle() && self.entries.len() > 1).then(|| (cur + 1) % self.entries.len())
     }
 
-    /// Record that `idx` is now showing (after a successful load).
+    /// Record that `idx` is now showing (after a successful load) and sync playlist position.
     pub fn commit(&mut self, idx: usize, _nav: Nav, now: Instant) {
         self.current = Some(idx);
         self.stalled = false;
+        self.playlist.set_position(idx as u32, true, |_| Ok(()));
         self.control.start_preset(self.secs(now));
     }
 
@@ -408,6 +507,10 @@ impl PresetBrowser {
 
     pub fn entry(&self, idx: usize) -> &PresetEntry {
         &self.entries[idx]
+    }
+
+    pub fn entries(&self) -> &[PresetEntry] {
+        &self.entries
     }
 
     pub fn current(&self) -> Option<usize> {
@@ -556,6 +659,7 @@ mod tests {
             .map(|i| PresetEntry {
                 path: PathBuf::from(format!("{i}.milk")),
                 name: format!("{i}"),
+                variants: Vec::new(),
             })
             .collect()
     }
@@ -716,6 +820,7 @@ mod tests {
         assert_eq!(b.after_failure(failed, Nav::Prev, 1), Some(1));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_loops_and_aliases_are_scanned_once() {
         let d = std::env::temp_dir().join(format!("lactea-presets-loop-{}", std::process::id()));
@@ -743,6 +848,7 @@ mod tests {
             found.push(PresetEntry {
                 path: PathBuf::from(format!("/nonexistent/{i}.milk")),
                 name: format!("{i}"),
+                variants: Vec::new(),
             });
         }
         let t = Instant::now();
@@ -836,5 +942,50 @@ mod tests {
         };
         assert_eq!(order(a), order(a));
         assert_ne!(order(a), order(b));
+    }
+
+    #[test]
+    fn variant_family_key_groups_numbered_and_remixed_variants() {
+        assert_eq!(
+            variant_family_key(Path::new("$$$ Royal - Mashup (1).milk")),
+            variant_family_key(Path::new("$$$ Royal - Mashup (266).milk"))
+        );
+        assert_eq!(
+            variant_family_key(Path::new("Flexi - Crush Ice v2.milk")),
+            variant_family_key(Path::new("Flexi - Crush Ice (Remix).milk"))
+        );
+        assert_ne!(
+            variant_family_key(Path::new("Alpha Wave.milk")),
+            variant_family_key(Path::new("Beta Wave.milk"))
+        );
+    }
+
+    #[test]
+    fn deduplicate_and_group_removes_exact_content_dupes_and_collapses_variants() {
+        let d = std::env::temp_dir().join(format!("lactea-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("Foo (1).milk");
+        let a_dupe = d.join("Foo_copy.milk");
+        let a_var = d.join("Foo (2).milk");
+        let b = d.join("Bar.milk");
+        std::fs::write(&a, b"preset A bytes").unwrap();
+        std::fs::write(&a_dupe, b"preset A bytes").unwrap();
+        std::fs::write(&a_var, b"preset A variant 2 bytes").unwrap();
+        std::fs::write(&b, b"preset B bytes").unwrap();
+
+        let raw = vec![
+            entry_for_file(&a),
+            entry_for_file(&a_dupe),
+            entry_for_file(&a_var),
+            entry_for_file(&b),
+        ];
+        let out = deduplicate_and_group(raw);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "Bar");
+        assert!(out[0].variants.is_empty());
+        assert_eq!(out[1].name, "Foo (1)");
+        assert_eq!(out[1].variants, vec![a_var]);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -11,9 +11,13 @@ mod cli;
 #[cfg(feature = "engine")]
 mod engine_vis;
 mod feed;
+#[cfg(feature = "engine")]
+mod gallery;
 mod gfx;
 mod input;
 mod presets;
+#[cfg(feature = "engine")]
+mod search_overlay;
 mod textures;
 mod visualizer;
 
