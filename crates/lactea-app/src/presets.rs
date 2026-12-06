@@ -29,18 +29,31 @@ pub struct PresetEntry {
     pub variants: Vec<PathBuf>,
 }
 
+/// Returns true if a path looks like a unit-test or diagnostic fixture rather than a real preset.
+pub fn is_test_fixture(path: &Path) -> bool {
+    path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.eq_ignore_ascii_case("tests")
+            || s.eq_ignore_ascii_case("fixtures")
+            || s.eq_ignore_ascii_case("projectm-upstream")
+    })
+}
+
 /// Normalize a preset filename into a family key so numbered/remixed variants
-/// (e.g. `foo (1).milk`, `foo (2).milk`, `foo v2.milk`, `foo [mix].milk`) group together.
+/// (e.g. `foo (1).milk`, `foo (2).milk`, `foo v2.milk`, `foo 3b.milk`,
+/// `foo --- author edit.milk`, `foo [mix].milk`) group together.
 pub fn variant_family_key(path: &Path) -> String {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // Strip `--- ...` author/edit suffixes (e.g. `foo (316) --- isosceles edit`).
+    let stem_base = stem.split("---").next().unwrap_or(&stem);
     // Strip parenthesized and bracketed suffixes/tags.
-    let mut cleaned = String::with_capacity(stem.len());
+    let mut cleaned = String::with_capacity(stem_base.len());
     let mut paren_depth = 0u32;
     let mut bracket_depth = 0u32;
-    for ch in stem.chars() {
+    for ch in stem_base.chars() {
         match ch {
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
@@ -50,17 +63,26 @@ pub fn variant_family_key(path: &Path) -> String {
             _ => {}
         }
     }
-    // Collapse whitespace and trim trailing version/number/remix tokens.
+    let cleaned = cleaned.trim().trim_end_matches(['-', '_']);
     let mut words: Vec<&str> = cleaned.split_whitespace().collect();
     while let Some(&last) = words.last() {
         let trimmed = last.trim_matches(|c: char| matches!(c, '-' | '_' | '.' | '+' | ','));
+        let is_digits_plus_opt_letter = !trimmed.is_empty()
+            && trimmed
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .chars()
+                .all(|c| c.is_ascii_digit())
+            && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count() <= 1;
+        let is_version_token = (trimmed.starts_with('v')
+            && trimmed.len() > 1
+            && trimmed[1..].chars().all(|c| {
+                c.is_ascii_digit() || c == '.' || (c.is_ascii_alphabetic() && trimmed.len() <= 4)
+            }))
+            || trimmed.starts_with("version");
         let is_variant_token = trimmed.is_empty()
-            || trimmed.chars().all(|c| c.is_ascii_digit())
-            || (trimmed.starts_with('v')
-                && trimmed.len() > 1
-                && trimmed[1..].chars().all(|c| {
-                    c.is_ascii_digit() || c == '.' || c.is_ascii_alphabetic() && trimmed.len() <= 4
-                }))
+            || is_digits_plus_opt_letter
+            || is_version_token
             || matches!(
                 trimmed,
                 "mix" | "remix" | "rmx" | "edit" | "nz+" | "nz" | "mash" | "tweak" | "ver"
@@ -86,15 +108,19 @@ pub fn content_hash(path: &Path) -> Option<u64> {
     Some(h)
 }
 
-/// Deduplicate presets by exact content hash and collapse variant families into a single
-/// primary `PresetEntry` (keeping extra variants in `PresetEntry::variants`), sorted in a `BTreeMap`.
+/// Deduplicate presets by exact content hash, filter out test fixtures, and collapse variant
+/// families into a single primary `PresetEntry` (keeping extra variants in `PresetEntry::variants`),
+/// sorted in a `BTreeMap` with numeric-only names pushed to the end.
 pub fn deduplicate_and_group(raw: Vec<PresetEntry>) -> Vec<PresetEntry> {
     let mut seen_hashes: HashSet<u64> = HashSet::new();
     let mut seen_names: HashSet<String> = HashSet::new();
-    let mut families: std::collections::BTreeMap<String, PresetEntry> =
+    let mut families: std::collections::BTreeMap<(bool, String), PresetEntry> =
         std::collections::BTreeMap::new();
 
     for entry in raw {
+        if is_test_fixture(&entry.path) {
+            continue;
+        }
         let lower_name = entry
             .path
             .file_name()
@@ -109,10 +135,12 @@ pub fn deduplicate_and_group(raw: Vec<PresetEntry>) -> Vec<PresetEntry> {
             continue;
         }
         let family = variant_family_key(&entry.path);
-        match families.get_mut(&family) {
+        let numeric_only = !family.chars().any(|c| c.is_ascii_alphabetic());
+        let sort_key = (numeric_only, family);
+        match families.get_mut(&sort_key) {
             Some(primary) => primary.variants.push(entry.path),
             None => {
-                families.insert(family, entry);
+                families.insert(sort_key, entry);
             }
         }
     }
@@ -951,6 +979,16 @@ mod tests {
             variant_family_key(Path::new("$$$ Royal - Mashup (266).milk"))
         );
         assert_eq!(
+            variant_family_key(Path::new("$$$ Royal - Mashup (257).milk")),
+            variant_family_key(Path::new(
+                "$$$ Royal - Mashup (316) --- Isosceles edit.milk"
+            ))
+        );
+        assert_eq!(
+            variant_family_key(Path::new("_Mig_304 - geiss remix 3.milk")),
+            variant_family_key(Path::new("_Mig_304 - geiss remix 3b.milk"))
+        );
+        assert_eq!(
             variant_family_key(Path::new("Flexi - Crush Ice v2.milk")),
             variant_family_key(Path::new("Flexi - Crush Ice (Remix).milk"))
         );
@@ -958,6 +996,15 @@ mod tests {
             variant_family_key(Path::new("Alpha Wave.milk")),
             variant_family_key(Path::new("Beta Wave.milk"))
         );
+        assert!(is_test_fixture(Path::new(
+            "presets/stims/tests/fixtures/000-empty.milk"
+        )));
+        assert!(is_test_fixture(Path::new(
+            "presets/stims/libraries/projectm-upstream/000-empty.milk"
+        )));
+        assert!(!is_test_fixture(Path::new(
+            "presets/cream-of-the-crop/Dancer/003.milk"
+        )));
     }
 
     #[test]
