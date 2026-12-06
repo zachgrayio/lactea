@@ -4,6 +4,8 @@
 //! engine plugs in as `engine_vis::EngineVisualizer` (feature `engine`), the built-in
 //! oscilloscope exists to develop and test everything else.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod capture;
