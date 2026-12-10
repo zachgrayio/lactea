@@ -178,6 +178,15 @@ pub struct Args {
     #[arg(long)]
     pub fullscreen: bool,
 
+    /// Start in live preset gallery mode (G toggles; scroll wheel changes grid size;
+    /// Left/Right pages; double-click a tile to fill the window; Esc returns to gallery).
+    #[arg(long)]
+    pub gallery: bool,
+
+    /// Initial gallery grid density level (2..=20; default 4 -> 4x4 on 16:9, adapted for portrait/ultrawide).
+    #[arg(long, default_value_t = 4, value_name = "N", value_parser = clap::value_parser!(u32).range(2..=20))]
+    pub grid: u32,
+
     /// What draws into the window.
     #[arg(long, value_enum, default_value_t = VisualizerKind::default_kind())]
     pub visualizer: VisualizerKind,

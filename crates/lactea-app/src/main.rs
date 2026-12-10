@@ -4,6 +4,8 @@
 //! engine plugs in as `engine_vis::EngineVisualizer` (feature `engine`), the built-in
 //! oscilloscope exists to develop and test everything else.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod capture;
@@ -11,9 +13,13 @@ mod cli;
 #[cfg(feature = "engine")]
 mod engine_vis;
 mod feed;
+#[cfg(feature = "engine")]
+mod gallery;
 mod gfx;
 mod input;
 mod presets;
+#[cfg(feature = "engine")]
+mod search_overlay;
 mod textures;
 mod visualizer;
 

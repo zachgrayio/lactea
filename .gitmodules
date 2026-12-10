@@ -1,0 +1,15 @@
+[submodule "presets/cream-of-the-crop"]
+	path = presets/cream-of-the-crop
+	url = https://github.com/projectM-visualizer/presets-cream-of-the-crop.git
+[submodule "presets/milkdrop-original"]
+	path = presets/milkdrop-original
+	url = https://github.com/projectM-visualizer/presets-milkdrop-original.git
+[submodule "presets/projectm-classic"]
+	path = presets/projectm-classic
+	url = https://github.com/projectM-visualizer/presets-projectm-classic.git
+[submodule "presets/textures"]
+	path = presets/textures
+	url = https://github.com/projectM-visualizer/presets-milkdrop-texture-pack.git
+[submodule "presets/stims"]
+	path = presets/stims
+	url = https://github.com/zz-plant/stims.git
